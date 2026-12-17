@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **pygenogrove pinned to 0.11.0**: it stops reporting a failed small write as a successful `serialize`, so a truncated graph file is no longer taken for a complete one, and fixes a `FastaIndex` crash when several threads open an index at once. The pin is exact because pygenogrove changes behaviour between versions and decides how the annotation graph is written and read, so a newer one is adopted only once it has been tested against this library. ([#11](https://github.com/genogrove/varbor/pull/11))
+
 ### Refactored
 
 - **GTF read with pygenogrove's `GffReader`**: `parse_gtf` no longer parses GTF lines itself; the records it returns are unchanged. Requires pygenogrove 0.10.1, which keeps every value of a repeated attribute such as `tag`. ([#10](https://github.com/genogrove/varbor/pull/10))

@@ -85,9 +85,15 @@ graph.build("gencode.v44.annotation.gtf.gz").serialize("annotation.gg")
 grove = pg.Grove.deserialize("annotation.gg")
 ```
 
-A `.gg` file written by an older varbor lacks fields a newer one expects and
-**loads with wrong values rather than failing**. Rebuild it whenever varbor's
-graph contents change — the CHANGELOG says when that happens.
+A `.gg` file written by an older varbor lacks fields a newer one expects.
+**Translation refuses it** rather than guessing: `protein` checks the fields in
+`translate.REQUIRED` and raises `ValueError: transcript <id> lacks <fields>: the
+annotation graph was built by an older varbor; rebuild it`. Rebuild whenever
+varbor's graph contents change — the CHANGELOG says when that happens.
+
+That guard is the contract: a field added to the graph must be added to
+`REQUIRED`, or a stale graph reaches translation with it missing and the error
+never fires.
 
 ## The modules
 

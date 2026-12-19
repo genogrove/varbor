@@ -39,12 +39,17 @@ against this library.
 **All positions are 0-based with both ends inclusive**, and exon lists are in
 genomic order regardless of strand. This matches pygenogrove and differs from
 GTF/GFF3 (1-based, both ends inclusive) and from BED (0-based, half-open).
-`parse_gtf` converts on the way in; nothing else converts.
+The two readers convert on the way in — `graph.parse_gtf` from GTF, and
+`splicing.read_events` from SplAdder's 1-based GFF3 — so `Event.isoforms` is
+already converted. Nothing downstream converts again.
 
 On the minus strand, genomic order is the reverse of transcript order: the
-transcript's first exon is the last element of the list. Functions that work in
-transcript space — `mrna`, `mrna_offset`, `nmd` — take the strand and reverse
-internally. Functions that work in genomic space do not.
+transcript's first exon is the last element of the list. Functions working in
+transcript space reverse internally: `mrna`, `mrna_offset` and `nmd` take the
+strand, while `protein`, `cds_end_offset` and `splicing.effect` take it from
+`tx`. `graph.transcripts` is a genomic-space query that also takes a strand, but
+it *filters* on it — a query with the wrong strand returns nothing rather than
+everything.
 
 ## Quick start
 
@@ -57,7 +62,7 @@ fetch = genome("GRCh38.primary_assembly.genome.fa")    # indexed on first use
 
 # the directory holding SplAdder's merge_graphs_*_C<confidence>.confirmed files
 for event in splicing.read_events("spladder_out", confidence=3):
-    # span both isoforms: the target may reach further than the source
+    # both isoforms, since which one is the source is not known yet
     lo = min(iso[0][0] for iso in event.isoforms)
     hi = max(iso[-1][1] for iso in event.isoforms)
     overlapping = list(graph.transcripts(grove, event.chrom, event.strand, lo, hi))
@@ -91,9 +96,11 @@ A `.gg` file written by an older varbor lacks fields a newer one expects.
 annotation graph was built by an older varbor; rebuild it`. Rebuild whenever
 varbor's graph contents change — the CHANGELOG says when that happens.
 
-That guard is the contract: a field added to the graph must be added to
-`REQUIRED`, or a stale graph reaches translation with it missing and the error
-never fires.
+The guard covers the five fields in `REQUIRED`. A field added to the graph and
+read back later should join them, or a stale graph reaches that reader with the
+field missing and raises `KeyError` instead of the rebuild message — which is
+already what happens for `cds_start_nf`, stored in the payload but absent from
+`REQUIRED` and currently read by nothing.
 
 ## The modules
 
@@ -116,7 +123,9 @@ using it.
 | `exons(grove, tx_key)` | one transcript's exons, in genomic order |
 
 A transcript **record** is the payload on the indexed key, and is what every
-other function means by `tx`:
+other function means by `tx`. `parse_gtf` returns the same fields **plus
+`exons`**; `build` strips that one, since the graph holds the exons as its own
+keys. The table below is the payload:
 
 | Field | Meaning |
 |---|---|
@@ -136,6 +145,9 @@ pseudoautosomal copies can), an exon whose transcript has no transcript line, or
 a line missing a mandatory attribute. Gzipped input is fine and line order does
 not matter.
 
+`build` **silently skips a transcript with a transcript line but no exon rows**,
+so it appears in `parse_gtf`'s dict and not in the graph.
+
 ### `varbor.splicing` — alternative splicing
 
 SplAdder reports every event class as **two isoforms with explicit exon lists**,
@@ -149,7 +161,12 @@ which is what makes one rule enough for all of them.
 | `carries` / `locate` / `apply` | the structural matching, if you need it directly |
 
 **`Event`**: `event_id`, `cls`, `chrom`, `strand`, `gene_id`, `isoforms` (two
-exon lists), `row` (the txt row, kept whole, for read support).
+exon lists), `row` (the txt row, kept whole, for read support — **`None` when no
+`.txt.gz` sits beside the GFF3**).
+
+`read_events` **raises `FileNotFoundError`** when no file matches the directory
+and confidence level, rather than returning an empty list: a wrong path must not
+look like a sample with no splicing events.
 
 **The one rule.** The *source* is the isoform some annotated transcript carries;
 the *target* is the other one. A transcript carries the source when the source's
@@ -182,7 +199,7 @@ the source:
 | `frameshift` | the change in spliced length is not a multiple of three |
 | `exons` | the transcript's exons after the event |
 | `mrna` | the spliced mutant sequence |
-| `cds_offset` | mRNA index of the CDS start in it |
+| `cds_offset` | mRNA index of the CDS start — **translation begins at `cds_offset + tx["cds_frame"]`**, not at `cds_offset` |
 | `wt_protein`, `mt_protein` | reference and mutant proteins |
 | `var_start` | index of the first residue that differs |
 | `nmd` | the decay call, an `NMD` (below) |
@@ -190,10 +207,22 @@ the source:
 | `outcome` | When |
 |---|---|
 | `noncoding` | the transcript has no CDS; only `exons` is set |
-| `cds start lost` | the event destroys the start codon |
-| `unchanged` | the mutant protein equals the reference — a UTR-only change |
+| `cds start lost` | the changed exons no longer **hold the annotated CDS start position** |
+| `unchanged` | the mutant protein equals the reference |
 | `truncated wt` | the mutant is a strict prefix of the reference |
 | `mutated` | the mutant diverges and continues |
+
+Two of those are narrower than their names suggest.
+
+`cds start lost` is about the start *position*, not the start codon: it is set
+only when `mrna_offset` cannot find `tx["cds_start"]` in the changed exons. An
+event that alters the second or third base of a split start codon while keeping
+the first still translates — literally, since the initiator no longer matches —
+and comes back `mutated`. This is not a start-codon disruption detector.
+
+`unchanged` is `mt == wt` and nothing more; there is no test of whether the
+changed exons overlap the CDS. A UTR-only event is the common case, but mutually
+exclusive coding exons encoding the same residues are `unchanged` too.
 
 `frameshift` and `nmd` are set only where the change reaches the protein; they
 are `None` for a noncoding transcript, a lost start, or a change confined to a
@@ -213,7 +242,7 @@ a dict in a test.
 | `mrna_offset(strand, exons, pos)` | mRNA index of a genomic position, or `None` |
 | `translate(seq, chrom)` | residues up to the first stop |
 | `stop_codon(seq, start, chrom)` | mRNA index of the first in-frame stop, or `None` |
-| `protein(fetch, tx, exons, …)` | `(protein, mRNA, CDS offset)` for a transcript on these exons |
+| `protein(fetch, tx, exons, …)` | `(protein, mRNA, CDS offset)`; the offset is the CDS start, so reading frame starts at `offset + tx["cds_frame"]` |
 | `cds_end_offset(tx, exons)` | where translation must stop at the annotated CDS end |
 
 Two behaviours worth knowing. A **full start codon reads as `M`** whatever its
@@ -240,16 +269,23 @@ Otherwise it is a decay target.
 **`NMD`**: `status`, `exon` (1-based, transcript order), `dist_ejc` (bases from
 the stop to its exon's 3′ end), `escape` (which rule applied).
 
-| `status` | Meaning |
-|---|---|
-| `decay` | a decay target |
-| `escape` | escapes, by the rule in `escape` |
-| `nonstop` | the reading frame meets no stop codon — a different surveillance pathway, reported rather than judged by these rules |
-| `unknown` | the protein ends at an annotated CDS end that has no stop codon, so the stop is not known and neither is the call |
+| `status` | Set by | Meaning |
+|---|---|---|
+| `decay` | `nmd` | a decay target |
+| `escape` | `nmd` | escapes, by the rule in `escape` |
+| `nonstop` | `nmd` | the reading frame meets no stop codon — a different surveillance pathway, reported rather than judged by these rules |
+| `unknown` | `effect` | the protein ends at an annotated CDS end that has no stop codon, so the stop is not known and neither is the call |
 
 `exon`, `dist_ejc` and `escape` are all `None` for `nonstop` and `unknown`.
-Consumers must handle all four statuses: treating anything that is not `decay`
-as escaping will mislabel `nonstop` and `unknown`.
+
+`unknown` is the module constant `nmd.UNKNOWN`, assigned by `splicing.effect`;
+`nmd()` itself never returns it. **`nmd()` also returns a bare `None`** when no
+exon holds the given `stop` index — not an `NMD` — so a direct caller must check
+for that before reading `.status`. Through `effect` it cannot happen, because
+the stop comes from the same spliced sequence as the exons.
+
+Consumers of `Effect.nmd` must handle all four statuses: treating anything that
+is not `decay` as escaping will mislabel `nonstop` and `unknown`.
 
 ## Tests
 
